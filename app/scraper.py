@@ -1,4 +1,5 @@
-import httpx
+import requests
+import asyncio
 from bs4 import BeautifulSoup
 import pandas as pd
 from datetime import date, timedelta
@@ -18,14 +19,11 @@ async def scrape_agones(url: str):
                           or None if scraping fails.
     """
     try:
-        async with httpx.AsyncClient() as client:
-            response = await client.get(url, timeout=30.0)
-            response.raise_for_status()  # Raise an exception for bad status codes
-    except httpx.RequestError as e:
+        response = await asyncio.to_thread(
+            requests.get, url, timeout=30.0, allow_redirects=False
+        )
+    except requests.exceptions.RequestException as e:
         print(f"An HTTP error occurred while fetching {url}: {e}")
-        return None
-    except httpx.HTTPStatusError as e:
-        print(f"A bad status code was received for {url}: {e.response.status_code}")
         return None
 
     soup = BeautifulSoup(response.content, 'html.parser')
