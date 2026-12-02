@@ -1,6 +1,8 @@
 import pytest
+import numpy as np
+import requests
 from fastapi.testclient import TestClient
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 import os
 
 # Set the admin API key as an environment variable BEFORE the app is imported.
@@ -9,6 +11,7 @@ MOCK_API_KEY = "test-key-for-pytest"
 os.environ['ADMIN_API_KEY'] = MOCK_API_KEY
 
 from main import app
+from app import allwyn
 
 # --- Fixtures ---
 
@@ -47,6 +50,122 @@ async def test_get_predictions_model_not_loaded(client):
     # Restore state to not affect other tests
     app.state.ml_models = original_model_state
 
+@pytest.mark.parametrize(
+    ("event_status", "scores", "expected_score", "expected_result"),
+    [
+        ("ACTIVE", [], None, None),
+        (
+            "FINISHED",
+            {"HalfTimeResult": "1:0", "FullTimeResult": "2:2", "EndResult": "3:2"},
+            "2 - 2",
+            "Χ",
+        ),
+        ("FINISHED", {"HalfTimeResult": "1:0"}, None, None),
+        ("FINISHED", {"FullTimeResult": "-:-"}, None, None),
+    ],
+)
+def test_get_predictions_uses_allwyn_coupon(
+    client, monkeypatch, event_status, scores, expected_score, expected_result
+):
+    model = Mock(classes_=["1", "2", "Χ"])
+    model.predict.return_value = ["2"]
+    model.predict_proba.return_value = np.array([[0.2, 0.55, 0.25]])
+    monkeypatch.setitem(app.state.ml_models, "best_model", model)
+    db_session = Mock(side_effect=AssertionError("Predictions should fetch fixtures from Allwyn"))
+    monkeypatch.setattr("main.async_session", db_session)
+
+    odds = [
+        {"id": "4", "v": 1.84, "st": "ACTIVE"},
+        {"id": "1", "v": 3.8, "st": "ACTIVE"},
+        {"id": "3", "v": 3.15, "st": "ACTIVE"},
+    ]
+    market = {"id": "1", "st": "ACTIVE", "odds": odds}
+    event = {
+        "id": "13485351",
+        "st": event_status,
+        "dt": "2026-12-03T00:00:00+02:00",
+        "c": "",
+        "hm": {"n": "Ρεκολέτα"},
+        "aw": {"n": "Σαν Λούις"},
+        "loc": {"id": "CHIL"},
+        "lg": {"id": "426"},
+        "m": [{"id": "18:2.5", "st": "ACTIVE"}, market],
+        "scr": scores,
+    }
+    suspended_odds = [{**odds[0], "st": "SUSPENDED"}, *odds[1:]]
+    coupon_response = Mock()
+    coupon_response.json.return_value = {
+        "locMap": {"CHIL": {"n": "Χιλή"}},
+        "lgMap": {"426": {"n": "Πριμέρα Ντιβιζιόν Β"}},
+        "events": {
+            "content": [
+                event,
+                {**event, "id": "2", "m": [{**market, "st": "SUSPENDED"}]},
+                {**event, "id": "3", "m": [{**market, "odds": suspended_odds}]},
+                {**event, "id": "4", "dt": "2026-12-03T22:00:00Z"},
+            ]
+        },
+    }
+    get_coupon = Mock(return_value=coupon_response)
+    monkeypatch.setattr(allwyn.requests, "get", get_coupon)
+
+    response = client.get("/predictions/2026-12-03")
+
+    assert response.status_code == 200
+    assert response.json() == [{
+        "id": 13485351,
+        "matchDate": "2026-12-03",
+        "competition": "Χιλή - Πριμέρα Ντιβιζιόν Β",
+        "time": "00:00",
+        "matchCode": "13485351",
+        "teamHome": "Ρεκολέτα",
+        "teamAway": "Σαν Λούις",
+        "odds1": 3.8,
+        "oddsX": 3.15,
+        "odds2": 1.84,
+        "score": expected_score,
+        "result": expected_result,
+        "predictedResult": "2",
+        "prob1": 0.2,
+        "probX": 0.25,
+        "prob2": 0.55,
+    }]
+    assert get_coupon.call_args.args == ("https://dsob.allwyn.gr/sb/sport/soccer/coupon",)
+    assert get_coupon.call_args.kwargs["params"] == {
+        "locale": "el",
+        "onlyLive": "false",
+        "marketIds": "1",
+        "fromDate": "2026-12-03",
+        "toDate": "2026-12-03",
+    }
+    features = model.predict.call_args.args[0]
+    assert features.columns.tolist() == ["odds_1", "odds_x", "odds_2"]
+    assert features.iloc[0].tolist() == [3.8, 3.15, 1.84]
+    db_session.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("coupon", "error", "expected_status"),
+    [
+        ({"events": {"content": []}}, None, 404),
+        ({"events": {}}, None, 502),
+        (None, requests.HTTPError("403 Forbidden"), 502),
+    ],
+)
+def test_get_predictions_handles_empty_and_failed_coupons(client, monkeypatch, coupon, error, expected_status):
+    model = Mock()
+    monkeypatch.setitem(app.state.ml_models, "best_model", model)
+    coupon_response = Mock()
+    coupon_response.raise_for_status.side_effect = error
+    coupon_response.json.return_value = coupon
+    monkeypatch.setattr(allwyn.requests, "get", Mock(return_value=coupon_response))
+
+    response = client.get("/predictions/2026-12-03")
+
+    assert response.status_code == expected_status
+    model.predict.assert_not_called()
+
+
 def test_admin_endpoint_unauthorized(client):
     """Test that admin endpoints are protected against missing API keys."""
     response = client.post("/admin/clear-data")  # No API key header
@@ -76,4 +195,4 @@ async def test_admin_clear_data_authorized(client):
     assert "All match data has been cleared" in response.json()["message"]
 
     # Clear the override after the test
-    app.dependency_overrides.clear() 
+    app.dependency_overrides.clear()

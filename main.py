@@ -2,7 +2,6 @@ from fastapi import FastAPI, Depends, HTTPException, BackgroundTasks, APIRouter,
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import APIKeyHeader
 from pydantic import BaseModel, Field
-import pandas as pd
 from sqlalchemy.ext.asyncio import AsyncSession
 from contextlib import asynccontextmanager
 from datetime import datetime
@@ -15,7 +14,7 @@ import logging
 from starlette.requests import Request
 from starlette.datastructures import State
 
-from app import crud, ml_logic, scraper, models
+from app import allwyn, crud, ml_logic, scraper, models
 from app.database import async_session, engine, Base
 
 # --- Basic Setup ---
@@ -178,56 +177,31 @@ def get_training_status(task_id: str, request: Request):
     return status
 
 @app.get("/predictions/{match_date}")
-async def get_predictions(match_date: str, request: Request, db: AsyncSession = Depends(get_db)):
-    """
-    Returns predictions for a given date.
-    - Scrapes the data for the requested date to ensure it's up-to-date.
-    - Saves the fresh data to the database, overwriting any old data for that date.
-    - Uses the pre-trained model to make predictions on the new data.
-    """
+async def get_predictions(match_date: str, request: Request):
+    """Returns predictions and available full-time results from Allwyn."""
     try:
         parsed_date = datetime.strptime(match_date, "%Y-%m-%d").date()
     except ValueError:
         raise HTTPException(status_code=400, detail="Invalid date format. Please use YYYY-MM-DD.")
 
-    if not request.app.state.ml_models.get('best_model'):
+    model = request.app.state.ml_models.get('best_model')
+    if model is None:
         raise HTTPException(status_code=503, detail="Model not loaded. Please train a model first via the /train-model endpoint.")
 
-    # Always scrape fresh data for the requested date
-    logging.info(f"Scraping fresh data for {match_date}...")
-    scraped_data = await scraper.scrape_agones(f"https://agones.gr/ticker_minisite_show.php?navigation=yes&date={match_date}")
-    
-    if scraped_data is None or scraped_data.empty:
-        raise HTTPException(status_code=404, detail=f"Could not find or scrape any match data for {match_date}.")
-    
-    # Process and save the fresh data
-    scraped_data['Date'] = match_date
-    if 'ΣΚΟΡ' in scraped_data.columns:
-        scraped_data['Result'] = scraped_data['ΣΚΟΡ'].apply(scraper.get_match_result)
-    
-    await crud.bulk_insert_matches(db, scraped_data)
-    
-    # Retrieve the freshly saved data to ensure consistency
-    matches_df = await crud.get_matches_by_date_as_dataframe(db, parsed_date)
+    try:
+        predict_df = await allwyn.fetch_matches(parsed_date)
+    except allwyn.AllwynError as exc:
+        logging.warning("Could not fetch Allwyn match data for %s", match_date, exc_info=True)
+        raise HTTPException(status_code=502, detail="Could not load match data from Allwyn.") from exc
 
-    if matches_df.empty:
-        # This case should ideally not be reached if scraping was successful
-        raise HTTPException(status_code=404, detail=f"No match data available for {match_date} after scraping.")
-
-    odds_columns = ['odds_1', 'odds_x', 'odds_2']
-    for col in odds_columns:
-        matches_df[col] = pd.to_numeric(matches_df[col], errors='coerce')
-    
-    predict_df = matches_df.dropna(subset=odds_columns).copy()
     if predict_df.empty:
         raise HTTPException(status_code=404, detail=f"No matches with valid odds found for {match_date}.")
 
     X_predict = predict_df[['odds_1', 'odds_x', 'odds_2']]
-    
-    model = request.app.state.ml_models['best_model']
     predictions = model.predict(X_predict)
     probabilities = model.predict_proba(X_predict)
 
+    predict_df['result'] = predict_df['score'].map(scraper.get_match_result)
     predict_df['Predicted_Result'] = predictions
     for i, class_label in enumerate(model.classes_):
         predict_df[f'Prob_{class_label}'] = probabilities[:, i]
@@ -282,4 +256,4 @@ async def clear_model(request: Request, db: AsyncSession = Depends(get_db)):
     logging.info(f"Admin action: {message}")
     return {"message": message}
 
-app.include_router(admin_router) 
+app.include_router(admin_router)
