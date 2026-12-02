@@ -1,24 +1,14 @@
 import asyncio
+import os
+import re
 from datetime import date, datetime
 from math import isfinite
-import re
 from zoneinfo import ZoneInfo
 
 import pandas as pd
 import requests
 
 
-COUPON_URL = "https://dsob.allwyn.gr/sb/sport/soccer/coupon"
-COUPON_HEADERS = {
-    "Accept": "application/json, text/javascript, */*; q=0.01",
-    "Accept-Language": "el;q=0.9",
-    "Origin": "https://pamestoixima.allwyn.gr",
-    "Referer": "https://pamestoixima.allwyn.gr/",
-    "User-Agent": (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-        "(KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36"
-    ),
-}
 ATHENS = ZoneInfo("Europe/Athens")
 # Allwyn selection IDs for the home win, draw, and away win.
 RESULT_SELECTIONS = {"1": "odds_1", "3": "odds_x", "4": "odds_2"}
@@ -29,21 +19,23 @@ class AllwynError(RuntimeError):
 
 
 async def fetch_matches(match_date: date) -> pd.DataFrame:
-    """Fetch matches with usable 1X2 odds for an Athens calendar date."""
+    service_url = os.getenv("ALLWYN_SERVICE_URL", "").strip().rstrip("/")
+    if not service_url:
+        raise AllwynError("Set ALLWYN_SERVICE_URL to the Allwyn service base URL")
+
+    try:
+        timeout = float(os.environ["ALLWYN_SERVICE_TIMEOUT_SECONDS"])
+        if not isfinite(timeout) or timeout <= 0:
+            raise ValueError("Timeout must be finite and positive")
+    except (KeyError, ValueError) as exc:
+        raise AllwynError("Set ALLWYN_SERVICE_TIMEOUT_SECONDS to a positive number of seconds") from exc
+
     date_str = match_date.isoformat()
     try:
         response = await asyncio.to_thread(
             requests.get,
-            COUPON_URL,
-            params={
-                "locale": "el",
-                "onlyLive": "false",
-                "marketIds": "1",
-                "fromDate": date_str,
-                "toDate": date_str,
-            },
-            headers=COUPON_HEADERS,
-            timeout=30.0,
+            f"{service_url}/coupon/{date_str}",
+            timeout=timeout,
         )
         response.raise_for_status()
         return _parse_coupon(response.json(), match_date)

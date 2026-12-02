@@ -16,6 +16,12 @@ from app import allwyn
 # --- Fixtures ---
 
 @pytest.fixture
+def allwyn_settings(monkeypatch):
+    monkeypatch.setenv("ALLWYN_SERVICE_URL", "http://coupon.test:9000/")
+    monkeypatch.setenv("ALLWYN_SERVICE_TIMEOUT_SECONDS", "42.5")
+
+
+@pytest.fixture
 def client():
     """A TestClient that can be used to make requests to the app."""
     with TestClient(app) as c:
@@ -50,6 +56,7 @@ async def test_get_predictions_model_not_loaded(client):
     # Restore state to not affect other tests
     app.state.ml_models = original_model_state
 
+@pytest.mark.usefixtures("allwyn_settings")
 @pytest.mark.parametrize(
     ("event_status", "scores", "expected_score", "expected_result"),
     [
@@ -130,20 +137,14 @@ def test_get_predictions_uses_allwyn_coupon(
         "probX": 0.25,
         "prob2": 0.55,
     }]
-    assert get_coupon.call_args.args == ("https://dsob.allwyn.gr/sb/sport/soccer/coupon",)
-    assert get_coupon.call_args.kwargs["params"] == {
-        "locale": "el",
-        "onlyLive": "false",
-        "marketIds": "1",
-        "fromDate": "2026-12-03",
-        "toDate": "2026-12-03",
-    }
+    get_coupon.assert_called_once_with("http://coupon.test:9000/coupon/2026-12-03", timeout=42.5)
     features = model.predict.call_args.args[0]
     assert features.columns.tolist() == ["odds_1", "odds_x", "odds_2"]
     assert features.iloc[0].tolist() == [3.8, 3.15, 1.84]
     db_session.assert_not_called()
 
 
+@pytest.mark.usefixtures("allwyn_settings")
 @pytest.mark.parametrize(
     ("coupon", "error", "expected_status"),
     [
@@ -164,6 +165,20 @@ def test_get_predictions_handles_empty_and_failed_coupons(client, monkeypatch, c
 
     assert response.status_code == expected_status
     model.predict.assert_not_called()
+
+
+@pytest.mark.usefixtures("allwyn_settings")
+@pytest.mark.parametrize("variable", ["ALLWYN_SERVICE_URL", "ALLWYN_SERVICE_TIMEOUT_SECONDS"])
+def test_get_predictions_requires_allwyn_settings(client, monkeypatch, variable):
+    monkeypatch.delenv(variable)
+    monkeypatch.setitem(app.state.ml_models, "best_model", Mock())
+    get_coupon = Mock()
+    monkeypatch.setattr(allwyn.requests, "get", get_coupon)
+
+    response = client.get("/predictions/2026-12-03")
+
+    assert response.status_code == 502
+    get_coupon.assert_not_called()
 
 
 def test_admin_endpoint_unauthorized(client):
